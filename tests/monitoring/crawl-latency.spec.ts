@@ -44,6 +44,7 @@ test.describe('@monitoring Data Freshness Check', () => {
       console.log(`Found ${count} rows to check.`);
 
       let staleCount = 0;
+      let invalidCount = 0;
       let validCount = 0;
 
       for (let i = 0; i < count; i++) {
@@ -60,7 +61,19 @@ test.describe('@monitoring Data Freshness Check', () => {
           continue;
         }
 
-        const crawledAt = parseInt(crawledAtStr, 10);
+        const crawledAt = Number(crawledAtStr.trim());
+        if (!Number.isFinite(crawledAt) || crawledAt <= 0) {
+          invalidCount++;
+          if (invalidCount <= 5) {
+            alerts.push({
+              severity: 'WARNING',
+              message: `전광판 행의 data-crawled-at 값이 유효하지 않습니다 (${crawledAtStr}).`,
+              rowId,
+            });
+          }
+          continue;
+        }
+
         const diff = calculateTimeDiff(crawledAt);
         
         // Check if data is stale
