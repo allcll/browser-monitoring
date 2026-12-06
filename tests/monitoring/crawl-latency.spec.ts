@@ -3,6 +3,14 @@ import { calculateTimeDiff } from '../../utils/time';
 import { isWithinSchedule } from '../../utils/schedule';
 import { sendDiscordAlert, AlertItem } from '../../utils/discord';
 
+const MAX_SAMPLE_ROWS = 5;
+
+function formatRowSummary(sampleRowIds: string[], total: number): string {
+  const remaining = total - sampleRowIds.length;
+  const joined = sampleRowIds.join(', ');
+  return remaining > 0 ? `${joined} 외 ${remaining}건` : joined;
+}
+
 test.describe('@monitoring Data Freshness Check', () => {
   // Default threshold: 1 hour (can be overridden by env var)
   const MAX_DELAY_MS = process.env.MAX_DELAY_MS 
@@ -43,7 +51,18 @@ test.describe('@monitoring Data Freshness Check', () => {
       
       console.log(`Found ${count} rows to check.`);
 
+      const missingRowIds: string[] = [];
+      let missingCount = 0;
+
+      const invalidRowIds: string[] = [];
+      let invalidCount = 0;
+      let sampleInvalidValue = '';
+
+      const staleRowIds: string[] = [];
       let staleCount = 0;
+      let maxDiffMs = 0;
+      let oldestCrawledAt: number | undefined;
+
       let validCount = 0;
 
       for (let i = 0; i < count; i++) {
@@ -52,32 +71,57 @@ test.describe('@monitoring Data Freshness Check', () => {
         const rowId = await row.getAttribute('data-row-id') || `index-${i}`;
 
         if (!crawledAtStr) {
-          alerts.push({
-            severity: 'WARNING',
-            message: '전광판 페이지에서 data-crawled-at 속성을 가진 행이 누락되었습니다.',
-            rowId,
-          });
+          missingCount++;
+          if (missingRowIds.length < MAX_SAMPLE_ROWS) missingRowIds.push(rowId);
           continue;
         }
 
-        const crawledAt = parseInt(crawledAtStr, 10);
+        const crawledAt = Number(crawledAtStr.trim());
+        if (!Number.isFinite(crawledAt) || crawledAt <= 0) {
+          invalidCount++;
+          if (invalidRowIds.length < MAX_SAMPLE_ROWS) invalidRowIds.push(rowId);
+          if (!sampleInvalidValue) sampleInvalidValue = crawledAtStr;
+          continue;
+        }
+
         const diff = calculateTimeDiff(crawledAt);
         
         // Check if data is stale
         if (diff > MAX_DELAY_MS) {
           staleCount++;
-          // Add to alerts (limit to first 5 to avoid spamming)
-          if (staleCount <= 5) {
-            alerts.push({
-              severity: 'WARNING',
-              message: `전광판의 데이터가 오래되었습니다. 지연 시간:  ${Math.floor(diff / 1000 / 60)} 분`,
-              rowId,
-              timestamp: crawledAt,
-            });
+          if (staleRowIds.length < MAX_SAMPLE_ROWS) staleRowIds.push(rowId);
+          if (diff > maxDiffMs) {
+            maxDiffMs = diff;
+            oldestCrawledAt = crawledAt;
           }
         } else {
           validCount++;
         }
+      }
+
+      if (missingCount > 0) {
+        alerts.push({
+          severity: 'WARNING',
+          message: `전광판 페이지에서 data-crawled-at 속성이 누락되었습니다. (${missingCount}/${count}개)`,
+          rowId: formatRowSummary(missingRowIds, missingCount),
+        });
+      }
+
+      if (invalidCount > 0) {
+        alerts.push({
+          severity: 'WARNING',
+          message: `전광판 행의 data-crawled-at 값이 유효하지 않습니다. (${invalidCount}/${count}개, 예: "${sampleInvalidValue}")`,
+          rowId: formatRowSummary(invalidRowIds, invalidCount),
+        });
+      }
+
+      if (staleCount > 0) {
+        alerts.push({
+          severity: 'WARNING',
+          message: `전광판의 데이터가 오래되었습니다. (${staleCount}/${count}개, 최대 지연: ${Math.floor(maxDiffMs / 1000 / 60)}분)`,
+          rowId: formatRowSummary(staleRowIds, staleCount),
+          timestamp: oldestCrawledAt,
+        });
       }
 
       // 2. Indirect SSE Verification
@@ -85,7 +129,7 @@ test.describe('@monitoring Data Freshness Check', () => {
       if (count > 0 && validCount === 0) {
         alerts.push({
           severity: 'CRITICAL',
-          message: '전광판의 모든 행의 데이터가 오래되었습니다. SSE 연결 또는 크롤러가 다운되었을 수 있습니다.',
+          message: '전광판의 모든 행 데이터가 오래되었거나 유효하지 않습니다. SSE 연결 또는 크롤러가 다운되었을 수 있습니다.',
         });
       }
 
